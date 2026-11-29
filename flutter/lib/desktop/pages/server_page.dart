@@ -195,6 +195,8 @@ class ConnectionManagerState extends State<ConnectionManager>
       child: Obx(() {
         // Read the observables here, not inside LayoutBuilder (which runs at layout time).
         final collapsed = MikzfixCmDock.collapsed.value;
+        // While the window slides in or out it keeps showing the panel.
+        final sliding = MikzfixCmDock.sliding.value;
         final tabState = serverModel.tabController.state.value;
         final tabs = tabState.tabs.toList();
         final selected = tabState.selected;
@@ -202,7 +204,9 @@ class ConnectionManagerState extends State<ConnectionManager>
           final size = Size(constraints.maxWidth, constraints.maxHeight);
           // While the window is being resized between states it can briefly have the other
           // state's size; the tab fits anything, the panel needs room.
-          if (collapsed || size.width < 200 || size.height < 300) {
+          if ((collapsed && !sliding) ||
+              size.width < 200 ||
+              size.height < 300) {
             return SizedBox(
               width: size.width,
               height: size.height,

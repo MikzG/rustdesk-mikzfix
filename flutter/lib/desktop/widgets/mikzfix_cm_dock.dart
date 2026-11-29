@@ -61,6 +61,13 @@ class MikzfixCmDock {
   /// connection expands it again.
   static final RxBool collapsed = false.obs;
 
+  /// True while the window slides between the tab and the panel (Windows): the content keeps
+  /// showing the panel, so it slides out of / back into the edge like TeamViewer's.
+  static final RxBool sliding = false.obs;
+
+  /// The state the window was last placed in (null = never placed yet, no slide).
+  static bool? _shownCollapsed;
+
   static bool _applying = false;
   static bool _pending = false;
   static final Set<String> _seenAttention = {};
@@ -105,6 +112,8 @@ class MikzfixCmDock {
       if (gFFI.chatModel.isShowCMSidePage) return;
       if (gFFI.serverModel.clients.any(_needsAttention)) return;
     }
+    // Keep the panel on screen until the slide starts (Windows), instead of a blue slab.
+    if (isWindows && _shownCollapsed == false) sliding.value = true;
     collapsed.value = true;
     if (gFFI.chatModel.isShowCMSidePage) {
       // Closes the side page; it re-docks through apply() itself.
@@ -188,6 +197,7 @@ class MikzfixCmDock {
       // macOS/Linux: window_manager's own alignment (work area of the current display).
       await windowManager.setSizeAlignment(size, Alignment.centerRight);
     }
+    sliding.value = false;
     await windowManager.setAlwaysOnTop(true);
   }
 
@@ -207,12 +217,61 @@ class MikzfixCmDock {
     final x = area.right - w - (gap * scale).roundToDouble();
     final y = area.top + ((area.height - h) / 2).roundToDouble();
     final physical = Size(w, h);
+
+    final nowCollapsed = collapsed.value;
+    final wasCollapsed = _shownCollapsed;
+    _shownCollapsed = nowCollapsed;
+    // A screen right of the primary would show the part of the window that is "off screen"
+    // while it slides: place it at once there.
+    final screenOnTheRight = screens.any((s) => s.frame.left >= primary.frame.right);
+    if (wasCollapsed != null && wasCollapsed != nowCollapsed && !screenOnTheRight) {
+      final tabW = (kMikzfixCmTabSize.width * scale).roundToDouble();
+      if (nowCollapsed) {
+        // Panel slides right until only a tab-wide strip is left, then becomes the tab. Its
+        // place is worked out again, as apply() put it (the side page is closed by now).
+        final pw = min((kMikzfixCmPanelWidth * scale).roundToDouble(), area.width);
+        final ph = min((kMikzfixCmPanelHeight * scale).roundToDouble(), area.height);
+        final px = area.right - pw - (kMikzfixCmEdgeGap * scale).roundToDouble();
+        final py = area.top + ((area.height - ph) / 2).roundToDouble();
+        sliding.value = true;
+        await _slideX(px, area.right - tabW, py);
+        sliding.value = false;
+        await windowManager.setSize(physical, ignoreDevicePixelRatio: true);
+        await windowManager.setPosition(Offset(x, y), ignoreDevicePixelRatio: true);
+        await windowManager.setSize(physical, ignoreDevicePixelRatio: true);
+      } else {
+        // Panel appears behind the tab, a tab-wide strip on screen, and slides out to its place.
+        sliding.value = true;
+        await windowManager.setSize(physical, ignoreDevicePixelRatio: true);
+        await windowManager.setPosition(Offset(area.right - tabW, y),
+            ignoreDevicePixelRatio: true);
+        await windowManager.setSize(physical, ignoreDevicePixelRatio: true);
+        WidgetsBinding.instance.scheduleForcedFrame();
+        await Future.delayed(const Duration(milliseconds: 30));
+        await _slideX(area.right - tabW, x, y);
+        sliding.value = false;
+      }
+      return true;
+    }
+    sliding.value = false;
     // Size, move, size again: moving across monitors with different DPI changes the size
     // (same order as restoreWindowPosition in common.dart).
     await windowManager.setSize(physical, ignoreDevicePixelRatio: true);
     await windowManager.setPosition(Offset(x, y), ignoreDevicePixelRatio: true);
     await windowManager.setSize(physical, ignoreDevicePixelRatio: true);
     return true;
+  }
+
+  /// Moves the window horizontally (physical pixels) with an ease-out over ~220 ms.
+  static Future<void> _slideX(double from, double to, double y) async {
+    const steps = 14;
+    for (var i = 1; i <= steps; i++) {
+      final t = i / steps;
+      final eased = 1 - pow(1 - t, 3).toDouble();
+      final x = (from + (to - from) * eased).roundToDouble();
+      await windowManager.setPosition(Offset(x, y), ignoreDevicePixelRatio: true);
+      await Future.delayed(const Duration(milliseconds: 16));
+    }
   }
 }
 
