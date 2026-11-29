@@ -531,23 +531,29 @@ class _CmHeaderState extends State<_CmHeader>
     with AutomaticKeepAliveClientMixin {
   Client get client => widget.client;
 
-  // mikzfix: the panel is rebuilt on every collapse/expand, so the session time lives
-  // outside the widget, per connection, or it would restart from zero each time.
-  static final Map<int, int> _elapsed = {};
+  // mikzfix: the session time is wall-clock time since the connection was accepted, kept per
+  // connection outside the widget. The panel is rebuilt on every collapse/expand and nothing
+  // ticks while it is collapsed, so counting ticks lost the collapsed minutes.
+  static final Map<int, DateTime> _since = {};
+  static final Map<int, DateTime> _until = {};
 
   final _time = 0.obs;
   Timer? _timer;
 
+  void _updateTime() {
+    if (!client.authorized) return;
+    final since = _since.putIfAbsent(client.id, () => DateTime.now());
+    final end = client.disconnected
+        ? _until.putIfAbsent(client.id, () => DateTime.now())
+        : DateTime.now();
+    _time.value = end.difference(since).inSeconds;
+  }
+
   @override
   void initState() {
     super.initState();
-    _time.value = _elapsed[client.id] ?? 0;
-    _timer = Timer.periodic(Duration(seconds: 1), (_) {
-      if (client.authorized && !client.disconnected) {
-        _time.value = _time.value + 1;
-        _elapsed[client.id] = _time.value;
-      }
-    });
+    _updateTime();
+    _timer = Timer.periodic(Duration(seconds: 1), (_) => _updateTime());
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       gFFI.serverModel.tabController.onSelected?.call(client.id.toString());
