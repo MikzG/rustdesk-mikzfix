@@ -93,6 +93,8 @@ class MikzfixCmDock {
     if (!collapsed.value) return;
     collapsed.value = false;
     await apply();
+    // Tucks itself away again after the idle delay (see ServerModel.restartCmAutoCollapse).
+    gFFI.serverModel.restartCmAutoCollapse();
   }
 
   /// [auto] is the idle timer: it never hides a pending request, an incoming voice call or an
@@ -155,6 +157,13 @@ class MikzfixCmDock {
       debugPrint('mikzfix cm dock: apply failed: $e');
     } finally {
       _applying = false;
+    }
+    // Windows does not always repaint a frameless window after it shrinks to the tab: the
+    // tab showed only its blue background, without the logo, until something else redrew it.
+    // Ask for fresh frames once the new size has settled.
+    for (final ms in const [60, 250]) {
+      await Future.delayed(Duration(milliseconds: ms));
+      WidgetsBinding.instance.scheduleForcedFrame();
     }
   }
 
@@ -265,15 +274,27 @@ class MikzfixCmEdgeTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: translate('mikzfix_cm_expand'),
-      child: Material(
-        color: MikzfixCmColors.brand,
-        child: InkWell(
-          onTap: () => MikzfixCmDock.expand(),
-          child: const Center(
-            child: MikzfixCmLogoTile(size: 26, radius: 6, padding: 2),
+    // Pinned to the top-left at the tab's own size: on Windows the Flutter view can keep the
+    // panel's 320x480 for a moment after the window shrinks, and a centred logo then sat far
+    // outside the 38x48 that is visible (the tab showed only blue).
+    return ColoredBox(
+      color: MikzfixCmColors.brand,
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: SizedBox.fromSize(
+          size: kMikzfixCmTabSize,
+          child: Semantics(
+            button: true,
+            label: translate('mikzfix_cm_expand'),
+            child: Material(
+              color: MikzfixCmColors.brand,
+              child: InkWell(
+                onTap: () => MikzfixCmDock.expand(),
+                child: const Center(
+                  child: MikzfixCmLogoTile(size: 26, radius: 6, padding: 2),
+                ),
+              ),
+            ),
           ),
         ),
       ),

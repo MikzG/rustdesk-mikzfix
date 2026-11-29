@@ -165,12 +165,10 @@ class ConnectionManagerState extends State<ConnectionManager>
   @override
   Widget build(BuildContext context) {
     final serverModel = Provider.of<ServerModel>(context);
+    // mikzfix: activity on the panel restarts the auto-collapse countdown instead of
+    // cancelling it for good, so the panel still tucks away 10 s after the customer is done.
     pointerHandler(PointerEvent e) {
-      if (serverModel.cmHiddenTimer != null) {
-        serverModel.cmHiddenTimer!.cancel();
-        serverModel.cmHiddenTimer = null;
-        debugPrint("CM hidden timer has been canceled");
-      }
+      serverModel.restartCmAutoCollapse();
     }
 
     // mikzfix: a new request, voice call or ended session brings the collapsed panel back.
@@ -193,6 +191,7 @@ class ConnectionManagerState extends State<ConnectionManager>
     return Listener(
       onPointerDown: pointerHandler,
       onPointerMove: pointerHandler,
+      onPointerHover: pointerHandler,
       child: Obx(() {
         // Read the observables here, not inside LayoutBuilder (which runs at layout time).
         final collapsed = MikzfixCmDock.collapsed.value;
@@ -532,15 +531,21 @@ class _CmHeaderState extends State<_CmHeader>
     with AutomaticKeepAliveClientMixin {
   Client get client => widget.client;
 
+  // mikzfix: the panel is rebuilt on every collapse/expand, so the session time lives
+  // outside the widget, per connection, or it would restart from zero each time.
+  static final Map<int, int> _elapsed = {};
+
   final _time = 0.obs;
   Timer? _timer;
 
   @override
   void initState() {
     super.initState();
+    _time.value = _elapsed[client.id] ?? 0;
     _timer = Timer.periodic(Duration(seconds: 1), (_) {
       if (client.authorized && !client.disconnected) {
         _time.value = _time.value + 1;
+        _elapsed[client.id] = _time.value;
       }
     });
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.

@@ -51,6 +51,21 @@ class ServerModel with ChangeNotifier {
 
   Timer? cmHiddenTimer;
 
+  /// mikzfix: (re)start the countdown that tucks the docked cm panel into its edge tab. Runs
+  /// on a new accepted session, on every expand and on pointer activity over the panel, so the
+  /// panel collapses kMikzfixCmAutoCollapseDelay after the last activity. Nothing to do while
+  /// it is already collapsed or no session is accepted.
+  void restartCmAutoCollapse() {
+    cmHiddenTimer?.cancel();
+    cmHiddenTimer = null;
+    if (desktopType != DesktopType.cm || MikzfixCmDock.collapsed.value) return;
+    if (!_clients.any((c) => c.authorized && !c.disconnected)) return;
+    cmHiddenTimer = Timer(kMikzfixCmAutoCollapseDelay, () {
+      cmHiddenTimer = null;
+      if (!hideCm) MikzfixCmDock.collapse(auto: true);
+    });
+  }
+
   final _wakelockKey = UniqueKey();
 
   bool get isStart => _isStart;
@@ -605,18 +620,15 @@ class ServerModel with ChangeNotifier {
       // taskbar entry to restore it from), and a bit later, so the customer can read who is
       // connected. Any pointer activity on the panel cancels it (ConnectionManager).
       final isCm = desktopType == DesktopType.cm;
-      cmHiddenTimer?.cancel();
-      cmHiddenTimer = Timer(
-          isCm ? kMikzfixCmAutoCollapseDelay : const Duration(seconds: 3), () {
-        if (!hideCm) {
-          if (isCm) {
-            MikzfixCmDock.collapse(auto: true);
-          } else {
-            windowManager.minimize();
-          }
-        }
-        cmHiddenTimer = null;
-      });
+      if (isCm) {
+        restartCmAutoCollapse();
+      } else {
+        cmHiddenTimer?.cancel();
+        cmHiddenTimer = Timer(const Duration(seconds: 3), () {
+          if (!hideCm) windowManager.minimize();
+          cmHiddenTimer = null;
+        });
+      }
     }
     parent.target?.chatModel
         .updateConnIdOfKey(MessageKey(client.peerId, client.id));
