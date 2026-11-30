@@ -14,6 +14,10 @@ on:
         description: "Only the macOS Apple Silicon DMG (fast check). Off: Windows, macOS arm64 + Intel, Linux and Android"
         type: boolean
         default: false
+      ios:
+        description: "Also an unsigned iOS IPA (for MikzSign); needs the full run"
+        type: boolean
+        default: true
 
 jobs:
   guard:
@@ -34,3 +38,4 @@ jobs:
       all-platforms: ${{ !inputs.macos-arm-only }}
       macos-arm-only: ${{ inputs.macos-arm-only }}
       extras: false
+      ios: ${{ inputs.ios }}
