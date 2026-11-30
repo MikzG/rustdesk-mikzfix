@@ -3,6 +3,7 @@
 // on the edge, and it has no taskbar entry on Windows, so the window can never be "lost":
 // it is always on top and every collapse/expand puts it back on the edge.
 
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -94,7 +95,29 @@ class MikzfixCmDock {
     } catch (e) {
       debugPrint('mikzfix cm dock: prepareWindow failed: $e');
     }
+    // The window is only re-placed on state changes; a monitor unplugged, a new resolution
+    // or scaling, or the taskbar moved could leave it outside the screen. Check the primary
+    // work area every few seconds and dock again when it changed.
+    _displayWatch ??= Timer.periodic(const Duration(seconds: 3), (_) async {
+      if (_applying || _dragMoving || _area == null) return;
+      try {
+        final screens = await window_size.getScreenList();
+        if (screens.isEmpty) return;
+        final primary = screens.firstWhere(
+            (s) => s.frame.left == 0 && s.frame.top == 0,
+            orElse: () => screens.first);
+        final scale = primary.scaleFactor > 0 ? primary.scaleFactor : 1.0;
+        if (primary.visibleFrame != _area || scale != _scale) {
+          _tabTop = null; // back to the default low position on the new screen
+          await apply();
+        }
+      } catch (e) {
+        debugPrint('mikzfix cm dock: display check failed: $e');
+      }
+    });
   }
+
+  static Timer? _displayWatch;
 
   static Future<void> expand() async {
     if (!collapsed.value) return;
@@ -166,6 +189,8 @@ class MikzfixCmDock {
       debugPrint('mikzfix cm dock: apply failed: $e');
     } finally {
       _applying = false;
+      // A failed pass must not leave the content stuck on the panel in a tab-sized window.
+      sliding.value = false;
     }
     // Windows does not always repaint a frameless window after it shrinks to the tab: the
     // tab showed only its blue background, without the logo, until something else redrew it.
