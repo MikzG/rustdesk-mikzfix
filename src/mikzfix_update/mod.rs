@@ -20,8 +20,9 @@ use std::{
 };
 
 lazy_static::lazy_static! {
-    /// Newest version seen by the window's own check (and its notes).
-    static ref NOVA: Mutex<Option<(Versao, Notas)>> = Mutex::new(None);
+    /// Newest version seen by the window's own check, its notes, and whether the manifest has
+    /// a file this machine can install by itself.
+    static ref NOVA: Mutex<Option<(Versao, Notas, bool)>> = Mutex::new(None);
 }
 
 static INICIO_JANELA: Once = Once::new();
@@ -89,28 +90,44 @@ fn user_agent() -> String {
 
 /// Blocking. Fetches and validates `latest.json` (https, mikzfix.tech only, no redirect away).
 pub fn buscar_manifesto() -> ResultType<Manifesto> {
-    let client = crate::hbbs_http::create_http_client_with_url_strict(URL_MANIFESTO)?;
+    // The signature first, then the manifest, both from our host; nothing is parsed until
+    // the Ed25519 signature over the exact bytes checks out with the embedded public key.
+    let assinatura = buscar_pequeno(URL_ASSINATURA, MAX_ASSINATURA)?;
+    let dados = buscar_pequeno(URL_MANIFESTO, MAX_MANIFESTO)?;
+    let _ = hbb_common::sodiumoxide::init();
+    ler_manifesto_assinado(&dados, &assinatura, CHAVE_PUBLICA_B64)
+        .map_err(|e| anyhow!("[mikzfix-update] {}", e))
+}
+
+/// Blocking GET of a small file at exactly `url` (no redirect elsewhere), at most `limite`.
+fn buscar_pequeno(url: &str, limite: usize) -> ResultType<Vec<u8>> {
+    let client = crate::hbbs_http::create_http_client_with_url_strict(url)?;
     let resp = client
-        .get(URL_MANIFESTO)
+        .get(url)
         .header(reqwest::header::USER_AGENT, user_agent())
         .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .timeout(Duration::from_secs(60))
         .send()?;
     if !resp.status().is_success() {
-        return Err(anyhow!(
-            "[mikzfix-update] {} respondeu {}",
-            URL_MANIFESTO,
-            resp.status()
-        ));
+        return Err(anyhow!("[mikzfix-update] {} respondeu {}", url, resp.status()));
     }
-    if resp.url().as_str() != URL_MANIFESTO {
+    if resp.url().as_str() != url {
         return Err(anyhow!(
-            "[mikzfix-update] o manifesto foi redirecionado para {}",
+            "[mikzfix-update] {} foi redirecionado para {}",
+            url,
             resp.url()
         ));
     }
     let bytes = resp.bytes()?;
-    ler_manifesto(&bytes).map_err(|e| anyhow!("[mikzfix-update] {}", e))
+    if bytes.len() > limite {
+        return Err(anyhow!(
+            "[mikzfix-update] {} tem {} bytes (máximo {})",
+            url,
+            bytes.len(),
+            limite
+        ));
+    }
+    Ok(bytes.to_vec())
 }
 
 /// Downloads `f` into `destino` (created new, never reused), checking size and sha256 while
@@ -212,6 +229,80 @@ pub fn marcar_a_instalar(versao: &Versao) {
     }
 }
 
+/// Attempts record: Windows next to the installed exe (as the marker), macOS in root's home
+/// (/var/root, like upstream's failure marker; survives reboots, unlike /var/run).
+#[cfg(target_os = "windows")]
+fn caminho_tentativas() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(|d| d.join("atualizacao-tentativas.json"))
+}
+
+#[cfg(target_os = "macos")]
+fn caminho_tentativas() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(
+        "/var/root/.mikzfix-remote-tentativas.json",
+    ))
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn ler_registo_tentativas() -> Option<(Versao, u32)> {
+    ler_tentativas(&std::fs::read(caminho_tentativas()?).ok()?)
+}
+
+/// False (and one log line) when this version already failed MAX_TENTATIVAS times.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn pode_tentar_versao(versao: &Versao) -> bool {
+    let reg = ler_registo_tentativas();
+    let ok = pode_tentar(reg, *versao);
+    if !ok {
+        log::warn!(
+            "[mikzfix-update] a versão {} falhou {} vezes: não volto a tentar até sair uma mais recente",
+            versao,
+            MAX_TENTATIVAS
+        );
+    }
+    ok
+}
+
+/// Counts one attempt at `versao` (before the download; a deferral for an active session is
+/// not counted because it returns before this).
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn contar_tentativa(versao: &Versao) {
+    let Some(p) = caminho_tentativas() else {
+        return;
+    };
+    let n = proxima_tentativa(ler_registo_tentativas(), *versao);
+    let dados = tentativas_json(versao, n, agora_segs());
+    #[cfg(target_os = "macos")]
+    let r = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(hbb_common::libc::O_NOFOLLOW | hbb_common::libc::O_CLOEXEC)
+            .open(&p)?;
+        let m = f.metadata()?;
+        if !m.file_type().is_file() || m.uid() != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "o registo não é um ficheiro do root",
+            ));
+        }
+        f.write_all(dados.as_bytes())
+    })();
+    #[cfg(target_os = "windows")]
+    let r = std::fs::write(&p, dados);
+    match r {
+        Ok(()) => log::info!("[mikzfix-update] tentativa {} da versão {}", n, versao),
+        Err(e) => log::warn!("[mikzfix-update] registo {}: {}", p.display(), e),
+    }
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn limpar_marcador() {
     if let Some(p) = caminho_marcador() {
@@ -230,6 +321,15 @@ fn versao_a_instalar(atual: Versao) -> Option<Versao> {
         let _ = atual;
         None
     }
+}
+
+/// The manifest key for this machine (Windows: MSI or not).
+fn chave_desta_maquina() -> Option<&'static str> {
+    #[cfg(target_os = "windows")]
+    let msi = crate::platform::is_msi_installed().unwrap_or(false);
+    #[cfg(not(target_os = "windows"))]
+    let msi = false;
+    chave_plataforma(std::env::consts::OS, std::env::consts::ARCH, msi)
 }
 
 /// Whether this machine installs updates by itself (what the card says).
@@ -256,9 +356,13 @@ pub fn estado_para_janela() -> String {
     }
     let nova = NOVA.lock().unwrap().clone();
     match nova {
-        Some((v, notas)) if v > atual => {
-            estado_json("disponivel", &atual, Some(&v), instala_sozinha(), &notas)
-        }
+        Some((v, notas, tem_ficheiro)) if v > atual => estado_json(
+            "disponivel",
+            &atual,
+            Some(&v),
+            tem_ficheiro && instala_sozinha(),
+            &notas,
+        ),
         _ => estado_json("nenhuma", &atual, None, instala_sozinha(), &sem_notas),
     }
 }
@@ -266,14 +370,18 @@ pub fn estado_para_janela() -> String {
 fn verificar_para_janela() -> ResultType<()> {
     let m = buscar_manifesto()?;
     let atual = versao_atual();
-    match avaliar(&m, atual, None) {
+    let oferta = avaliar(&m, atual, chave_desta_maquina());
+    // instala_esta(.., true): the manifest has an installable file for this platform; the
+    // card ANDs it with instala_sozinha() (install type, auto-update option) when it is read.
+    let tem_ficheiro = instala_esta(&oferta, true);
+    match oferta {
         Oferta::Nenhuma => {
             *NOVA.lock().unwrap() = None;
             log::info!("[mikzfix-update] sem versão nova ({} é a atual)", atual);
         }
         Oferta::Nova { versao, .. } => {
             log::info!("[mikzfix-update] versão nova {} (esta é {})", versao, atual);
-            *NOVA.lock().unwrap() = Some((versao, m.notas.clone()));
+            *NOVA.lock().unwrap() = Some((versao, m.notas.clone(), tem_ficheiro));
             avisar_janela();
         }
     }

@@ -119,5 +119,42 @@ class Testes(unittest.TestCase):
                 p.gerar(escolha, v, pasta, None, os.path.join(d, "z"))
 
 
+class Assinatura(unittest.TestCase):
+    """latest.json signing with a THROWAWAY key made here (never the real one)."""
+
+    def test_assinar_e_verificar(self):
+        import subprocess
+        import assinatura as a
+        with tempfile.TemporaryDirectory() as d:
+            chave = os.path.join(d, "teste.pem")
+            outra = os.path.join(d, "outra.pem")
+            for k in (chave, outra):
+                subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", k], check=True, capture_output=True)
+            pub = a.publica(chave)
+            latest = os.path.join(d, "latest.json")
+            sig = os.path.join(d, "latest.json.sig")
+            with open(latest, "w") as f:
+                f.write('{"schema":1,"app":"mikzfix-remote","version":"1.4.9-mf8"}\n')
+            a.assinar(chave, latest, sig)
+            a.verificar(latest, sig, pub)
+            # tampered byte
+            with open(latest, "r+") as f:
+                f.seek(40)
+                f.write("X")
+            with self.assertRaises(a.Erro):
+                a.verificar(latest, sig, pub)
+            # other key, and the production key does not accept a test signature
+            a.assinar(chave, latest, sig)
+            with self.assertRaises(a.Erro):
+                a.verificar(latest, sig, a.publica(outra))
+            with self.assertRaises(a.Erro):
+                a.verificar(latest, sig)
+            # garbage signature
+            with open(sig, "w") as f:
+                f.write("lixo")
+            with self.assertRaises(a.Erro):
+                a.verificar(latest, sig, pub)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,10 @@
 //! build (`MIKZFIX_BUILD` at compile time). A local build without `MIKZFIX_BUILD` is `N = 0`
 //! and never installs updates by itself (only shows that one exists).
 
+use hbb_common::{
+    base64::{engine::general_purpose::STANDARD as B64, Engine as _},
+    sodiumoxide::crypto::sign,
+};
 use serde_derive::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,6 +28,14 @@ use std::{
 /// Where the production manifest is published (the site syncs it from the
 /// `mikzfix-remote-producao` GitHub release).
 pub const URL_MANIFESTO: &str = "https://mikzfix.tech/downloads/mikzfix-remote/latest.json";
+/// Ed25519 signature of the exact bytes of latest.json (base64 of the 64-byte signature),
+/// written by publicar-producao with the GitHub secret MIKZFIX_UPDATE_SIGNING_KEY.
+pub const URL_ASSINATURA: &str = "https://mikzfix.tech/downloads/mikzfix-remote/latest.json.sig";
+/// Public key that signs the production manifests (raw 32 bytes, base64). Changing the key
+/// means a new build with the new key (see docs/ATUALIZACOES.md).
+pub const CHAVE_PUBLICA_B64: &str = "VxVcqXr6A2CiQmxtIPpw7aNU9dGqWiMmKAARF285wUQ=";
+/// The .sig file is ~90 bytes of base64.
+pub const MAX_ASSINATURA: usize = 512;
 /// Every download must start with this prefix (https, our host, our folder).
 pub const PREFIXO_DOWNLOADS: &str = "https://mikzfix.tech/downloads/mikzfix-remote/";
 /// Page with the downloads and the "how to open" instructions (notify-only platforms).
@@ -243,6 +255,47 @@ pub fn ler_manifesto(bytes: &[u8]) -> Result<Manifesto, String> {
     })
 }
 
+/// Checks the Ed25519 signature (`assinatura`: base64 text, whitespace allowed around it) of
+/// the exact manifest bytes with the public key `chave_b64`. Nothing in the manifest is read
+/// before this passes.
+pub fn verificar_assinatura(dados: &[u8], assinatura: &[u8], chave_b64: &str) -> Result<(), String> {
+    if assinatura.len() > MAX_ASSINATURA {
+        return Err("assinatura demasiado grande".to_owned());
+    }
+    let texto = std::str::from_utf8(assinatura)
+        .map_err(|_| "assinatura não é texto".to_owned())?
+        .trim();
+    let sig = B64
+        .decode(texto)
+        .map_err(|_| "assinatura não é base64".to_owned())?;
+    let sig: [u8; 64] = sig
+        .try_into()
+        .map_err(|_| "a assinatura não tem 64 bytes".to_owned())?;
+    let chave = B64
+        .decode(chave_b64)
+        .map_err(|_| "chave pública inválida".to_owned())?;
+    let chave = sign::PublicKey::from_slice(&chave).ok_or_else(|| "chave pública inválida".to_owned())?;
+    let sig = sign::Signature::from_bytes(&sig).map_err(|_| "assinatura inválida".to_owned())?;
+    if sign::verify_detached(&sig, dados, &chave) {
+        Ok(())
+    } else {
+        Err("assinatura do manifesto não confere".to_owned())
+    }
+}
+
+/// Signature first, then the manifest itself.
+pub fn ler_manifesto_assinado(
+    dados: &[u8],
+    assinatura: &[u8],
+    chave_b64: &str,
+) -> Result<Manifesto, String> {
+    if dados.len() > MAX_MANIFESTO {
+        return Err(format!("manifesto demasiado grande ({} bytes)", dados.len()));
+    }
+    verificar_assinatura(dados, assinatura, chave_b64)?;
+    ler_manifesto(dados)
+}
+
 fn nome_simples(nome: &str) -> bool {
     !nome.is_empty()
         && nome.len() <= 100
@@ -449,6 +502,63 @@ pub fn ler_marcador(bytes: &[u8], atual: Versao, agora_segs: u64) -> Option<Vers
         return None;
     }
     Some(versao)
+}
+
+/// After this many failed attempts at the same version the service stops trying it until a
+/// newer version is published (a broken installer must not loop every hour).
+pub const MAX_TENTATIVAS: u32 = 3;
+
+/// Attempts record kept by the service next to the marker:
+/// {"versao":"1.4.9-mf8","tentativas":2,"quando":secs}
+pub fn tentativas_json(versao: &Versao, tentativas: u32, agora_segs: u64) -> String {
+    serde_json::json!({
+        "versao": versao.to_string(),
+        "tentativas": tentativas,
+        "quando": agora_segs,
+    })
+    .to_string()
+}
+
+/// (version, attempts) from the record; None if missing or invalid.
+pub fn ler_tentativas(bytes: &[u8]) -> Option<(Versao, u32)> {
+    if bytes.len() > 1024 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let versao = Versao::parse(v.get("versao")?.as_str()?)?;
+    let n = u32::try_from(v.get("tentativas")?.as_u64()?).ok()?;
+    Some((versao, n))
+}
+
+/// Whether the service may try to install `nova`: always for a version it has not failed
+/// on, and for the same version only while it failed fewer than MAX_TENTATIVAS times.
+pub fn pode_tentar(registo: Option<(Versao, u32)>, nova: Versao) -> bool {
+    match registo {
+        Some((v, n)) if v == nova => n < MAX_TENTATIVAS,
+        _ => true,
+    }
+}
+
+/// The attempt count after one more attempt at `nova` (a newer version starts again at 1).
+pub fn proxima_tentativa(registo: Option<(Versao, u32)>, nova: Versao) -> u32 {
+    match registo {
+        Some((v, n)) if v == nova => n.saturating_add(1),
+        _ => 1,
+    }
+}
+
+/// The card says "instala-se sozinha" only when this machine installs by itself AND the
+/// manifest has a file for its platform (otherwise it shows the download button).
+pub fn instala_esta(oferta: &Oferta, instala_sozinha: bool) -> bool {
+    instala_sozinha
+        && matches!(
+            oferta,
+            Oferta::Nova {
+                ficheiro: Some(_),
+                pode_instalar: true,
+                ..
+            }
+        )
 }
 
 /// What the window shows (`main_get_common("mikzfix-update")`).
@@ -732,6 +842,95 @@ mod tests {
         assert_eq!(ler_marcador(m.as_bytes(), nova, 1000), None);
         assert_eq!(ler_marcador(b"{}", atual, 1000), None);
         assert_eq!(ler_marcador(b"lixo", atual, 1000), None);
+    }
+
+    fn par_de_chaves() -> (String, sign::SecretKey) {
+        // throwaway key, made here for the test only
+        let (pk, sk) = sign::gen_keypair();
+        (B64.encode(pk.as_ref()), sk)
+    }
+
+    fn assinar(dados: &[u8], sk: &sign::SecretKey) -> Vec<u8> {
+        let mut s = B64.encode(sign::sign_detached(dados, sk).as_ref()).into_bytes();
+        s.push(b'\n');
+        s
+    }
+
+    #[test]
+    fn assinatura_do_manifesto() {
+        let _ = hbb_common::sodiumoxide::init();
+        let (pk, sk) = par_de_chaves();
+        let (outra_pk, _) = par_de_chaves();
+        let dados = manifesto_json(
+            "1.4.9-mf42",
+            "https://mikzfix.tech/downloads/mikzfix-remote/MikzFix_RemoteDesk_win.msi",
+            SHA_A,
+            10,
+        )
+        .into_bytes();
+        let sig = assinar(&dados, &sk);
+        // valid
+        assert!(verificar_assinatura(&dados, &sig, &pk).is_ok());
+        assert_eq!(ler_manifesto_assinado(&dados, &sig, &pk).unwrap().versao, v("1.4.9-mf42"));
+        // one byte changed
+        let mut mexido = dados.clone();
+        let i = mexido.iter().position(|b| *b == b'2').unwrap();
+        mexido[i] = b'3';
+        assert!(verificar_assinatura(&mexido, &sig, &pk).is_err());
+        assert!(ler_manifesto_assinado(&mexido, &sig, &pk).is_err());
+        // other key
+        assert!(verificar_assinatura(&dados, &sig, &outra_pk).is_err());
+        // missing, garbage, wrong length, too big
+        for mau in [&b""[..], b"lixo!!", b"AAAA", &[b'A'; MAX_ASSINATURA + 1][..]] {
+            assert!(verificar_assinatura(&dados, mau, &pk).is_err());
+        }
+        // a bad public key never verifies
+        assert!(verificar_assinatura(&dados, &sig, "AAAA").is_err());
+        // the embedded production key is a valid 32-byte key
+        assert_eq!(B64.decode(CHAVE_PUBLICA_B64).unwrap().len(), 32);
+        assert!(sign::PublicKey::from_slice(&B64.decode(CHAVE_PUBLICA_B64).unwrap()).is_some());
+        // and it does not accept the throwaway key's signature
+        assert!(verificar_assinatura(&dados, &sig, CHAVE_PUBLICA_B64).is_err());
+    }
+
+    #[test]
+    fn tentativas_por_versao() {
+        let v8 = v("1.4.9-mf8");
+        let v9 = v("1.4.9-mf9");
+        // nothing recorded: try, first attempt
+        assert!(pode_tentar(None, v8));
+        assert_eq!(proxima_tentativa(None, v8), 1);
+        // same version: 1 and 2 failures still try, the 3rd stops it
+        let mut reg = None;
+        for esperado in 1..=MAX_TENTATIVAS {
+            assert!(pode_tentar(reg, v8));
+            let n = proxima_tentativa(reg, v8);
+            assert_eq!(n, esperado);
+            let j = tentativas_json(&v8, n, 1000);
+            reg = ler_tentativas(j.as_bytes());
+            assert_eq!(reg, Some((v8, n)));
+        }
+        assert!(!pode_tentar(reg, v8));
+        // a newer version starts again
+        assert!(pode_tentar(reg, v9));
+        assert_eq!(proxima_tentativa(reg, v9), 1);
+        // garbage is "nothing recorded"
+        assert_eq!(ler_tentativas(b"lixo"), None);
+        assert_eq!(ler_tentativas(b"{\"versao\":\"x\",\"tentativas\":1}"), None);
+        assert_eq!(ler_tentativas(b"{\"versao\":\"1.4.9-mf8\",\"tentativas\":-1}"), None);
+    }
+
+    #[test]
+    fn cartao_so_diz_automatico_com_ficheiro() {
+        let m = manifesto_ok();
+        let com = avaliar(&m, v("1.4.9-mf41"), Some(CHAVE_WIN_MSI));
+        let sem = avaliar(&m, v("1.4.9-mf41"), Some(CHAVE_LINUX_DEB));
+        let local = avaliar(&m, v("1.4.9"), Some(CHAVE_WIN_MSI));
+        assert!(instala_esta(&com, true));
+        assert!(!instala_esta(&com, false));
+        assert!(!instala_esta(&sem, true));
+        assert!(!instala_esta(&local, true));
+        assert!(!instala_esta(&Oferta::Nenhuma, true));
     }
 
     #[test]

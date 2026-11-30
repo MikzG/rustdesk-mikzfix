@@ -367,6 +367,17 @@ jobs:
           if [ "${{ matrix.job.arch }}" = "aarch64" ]; then suffix="_arm64"; fi
           mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/MikzFix_RemoteDesk${suffix}.exe"
 
+      - name: Check the MikzFix version in the binary
+        # mikzfix: the automatic updater compares 1.4.9-mf<N>; a binary without the run number
+        # would be "a local build" and never install updates. Fail here instead of shipping it.
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath ./rustdesk/rustdesk.exe -ArgumentList '--mikzfix-version' -NoNewWindow -Wait -PassThru -RedirectStandardOutput mfver.txt
+          $v = (Get-Content mfver.txt -Raw).Trim()
+          $esperado = "$env:VERSION-mf$env:MIKZFIX_BUILD"
+          Write-Host "binário: $v · esperado: $esperado"
+          if ($v -ne $esperado) { Write-Error "versão errada no binário: $v (esperado $esperado)"; exit 1 }
+
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
 

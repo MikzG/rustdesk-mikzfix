@@ -138,6 +138,10 @@ pub fn core_main() -> Option<Vec<String>> {
         if args[0] == "--version" {
             println!("{}", crate::VERSION);
             return None;
+        } else if args[0] == "--mikzfix-version" {
+            // mikzfix: version with the CI build number (1.4.9-mfN); CI checks it after building.
+            println!("{}", crate::mikzfix_update::versao_texto());
+            return None;
         } else if args[0] == "--build-date" {
             println!("{}", crate::BUILD_DATE);
             return None;

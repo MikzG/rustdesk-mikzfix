@@ -314,7 +314,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("mikzfix_update_manual_{}", "Version {} is available at mikzfix.tech."),
         ("mikzfix_update_download", "Download"),
         ("mikzfix_update_installing_title", "Installing the update"),
-        ("mikzfix_update_installing_{}", "Version {} is being installed. The app opens again by itself."),
+        ("mikzfix_update_installing_{}", "Version {} is being installed. Remote access comes back by itself; if the icon disappears, open MikzFix Remote."),
         ("mikzfix_update_mobile", "New version available. Tap to download."),
         ("mikzfix_mac_screen_tip", "Allow Screen Recording so MikzFix can see your screen."),
         ("mikzfix_mac_acc_tip", "Allow Accessibility so MikzFix can use the mouse and keyboard."),

@@ -803,7 +803,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("mikzfix_update_manual_{}", "A versão {} já está disponível em mikzfix.tech."),
         ("mikzfix_update_download", "Descarregar"),
         ("mikzfix_update_installing_title", "A instalar a atualização"),
-        ("mikzfix_update_installing_{}", "A versão {} está a ser instalada. A aplicação volta a abrir sozinha."),
+        ("mikzfix_update_installing_{}", "A versão {} está a ser instalada. O acesso remoto volta sozinho; se o ícone desaparecer, abre o MikzFix Remote."),
         ("mikzfix_update_mobile", "Nova versão disponível. Toque para descarregar."),
         ("mikzfix_mac_screen_tip", "Dá a permissão de Gravação de ecrã para a MikzFix ver o teu ecrã."),
         ("mikzfix_mac_acc_tip", "Dá a permissão de Acessibilidade para a MikzFix poder usar o rato e o teclado."),

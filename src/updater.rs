@@ -421,6 +421,11 @@ fn mikzfix_check_update_windows(manually: bool) -> ResultType<()> {
             (versao, ficheiro)
         }
     };
+    // After MAX_TENTATIVAS failed attempts at this version, wait for a newer one.
+    if !mu::pode_tentar_versao(&versao) {
+        return Ok(());
+    }
+    mu::contar_tentativa(&versao);
     // A new, unique file every time (never a file someone else could have left there).
     let destino = std::env::temp_dir().join(format!(
         "mikzfix-remote-{}-{:x}.msi",
@@ -790,6 +795,11 @@ fn mikzfix_check_update_as_root() -> ResultType<bool> {
             (versao, ficheiro)
         }
     };
+    // After MAX_TENTATIVAS failed attempts at this version, wait for a newer one.
+    if !mu::pode_tentar_versao(&versao) {
+        return Ok(false);
+    }
+    mu::contar_tentativa(&versao);
     let private_tmp_output = std::process::Command::new("/usr/bin/mktemp")
         .args(["-d", "/tmp/.rustdeskdownload-XXXXXX"])
         .output()?;

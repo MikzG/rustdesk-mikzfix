@@ -19,6 +19,12 @@ on:
         type: boolean
         default: true
 
+# mikzfix: two runs to the same test tag would mix their files (and mikzfix-versao.json);
+# the second one waits for the first.
+concurrency:
+  group: playground-${{ inputs.upload-tag }}
+  cancel-in-progress: false
+
 jobs:
   guard:
     runs-on: ubuntu-latest
