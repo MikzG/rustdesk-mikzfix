@@ -114,6 +114,27 @@ jobs:
           python3 .github/mikzfix/publicar.py gerar teste/escolha.json teste/mikzfix-versao.json teste "$atual" saida
           ls -la saida
 
+      - name: Assinar latest.json (Ed25519)
+        # mikzfix: the app only accepts a latest.json whose signature checks out with the public
+        # key it carries. The private key is the secret MIKZFIX_UPDATE_SIGNING_KEY (PKCS#8 PEM);
+        # it only lives in a 0600 temp file for this step and is never printed.
+        env:
+          CHAVE_PRIVADA: ${{ secrets.MIKZFIX_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CHAVE_PRIVADA:-}" ]; then
+            echo "Falta o segredo MIKZFIX_UPDATE_SIGNING_KEY: sem assinatura não se publica."
+            exit 1
+          fi
+          umask 077
+          k=$(mktemp)
+          trap 'rm -f "$k"' EXIT
+          printf '%s\n' "$CHAVE_PRIVADA" > "$k"
+          python3 .github/mikzfix/assinatura.py assinar "$k" saida/latest.json saida/latest.json.sig
+          rm -f "$k"
+          # the signature must verify with the key embedded in the app (not just any key)
+          python3 .github/mikzfix/assinatura.py verificar saida/latest.json saida/latest.json.sig
+
       - name: Publicar em mikzfix-remote-producao
         env:
           GH_TOKEN: ${{ github.token }}
@@ -127,11 +148,13 @@ jobs:
               --target "$(jq -r .commit teste/mikzfix-versao.json)" \
               --latest=false
           fi
-          # The files first, latest.json last: the site syncs when latest.json changes, and
+          # The files first, then latest.json.sig, latest.json last: the site syncs when latest.json changes, and
           # checks every file against it, so a half-finished upload is never served.
           for f in saida/MikzFix_RemoteDesk_* saida/mikzfix-versao.json; do
             gh release upload "$PRODUCAO" -R "$REPO" "$f" --clobber
           done
+          # signature before the manifest (the site and the app read latest.json.sig with it)
+          gh release upload "$PRODUCAO" -R "$REPO" saida/latest.json.sig --clobber
           gh release upload "$PRODUCAO" -R "$REPO" saida/latest.json --clobber
           gh release edit "$PRODUCAO" -R "$REPO" --notes-file saida/notas.md
           {
