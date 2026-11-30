@@ -195,7 +195,7 @@ class MikzfixCmDock {
     }
     if (!placed) {
       // macOS/Linux: window_manager's own alignment (work area of the current display).
-      await windowManager.setSizeAlignment(size, Alignment.centerRight);
+      await windowManager.setSizeAlignment(size, Alignment.bottomRight);
     }
     sliding.value = false;
     await windowManager.setAlwaysOnTop(true);
@@ -215,7 +215,10 @@ class MikzfixCmDock {
     final w = min((size.width * scale).roundToDouble(), area.width);
     final h = min((size.height * scale).roundToDouble(), area.height);
     final x = area.right - w - (gap * scale).roundToDouble();
-    final y = area.top + ((area.height - h) / 2).roundToDouble();
+    _area = area;
+    _scale = scale;
+    final tabTop = _tabTopPx();
+    final y = collapsed.value ? tabTop : _panelTopFor(tabTop, h);
     final physical = Size(w, h);
 
     final nowCollapsed = collapsed.value;
@@ -232,7 +235,7 @@ class MikzfixCmDock {
         final pw = min((kMikzfixCmPanelWidth * scale).roundToDouble(), area.width);
         final ph = min((kMikzfixCmPanelHeight * scale).roundToDouble(), area.height);
         final px = area.right - pw - (kMikzfixCmEdgeGap * scale).roundToDouble();
-        final py = area.top + ((area.height - ph) / 2).roundToDouble();
+        final py = _panelTopFor(tabTop, ph);
         sliding.value = true;
         await _slideX(px, area.right - tabW, py);
         sliding.value = false;
@@ -260,6 +263,85 @@ class MikzfixCmDock {
     await windowManager.setPosition(Offset(x, y), ignoreDevicePixelRatio: true);
     await windowManager.setSize(physical, ignoreDevicePixelRatio: true);
     return true;
+  }
+
+  // --- Vertical place (Windows), shared by the tab and the panel -------------------------
+  // One anchor, the tab's top (physical px). The panel opens with its header logo at the
+  // height of the tab's logo, as if it slid out of the tab; near the screen edges it is
+  // clamped to fit. Not remembered between sessions: every cm process starts low on the
+  // right, like TeamViewer.
+
+  /// Gap between the tab and the bottom of the work area by default (logical px).
+  static const double _kBottomMargin = 24;
+
+  /// Centre of the logo in the panel header from the panel's top (logical px; header 54).
+  static const double _kHeaderLogoCenter = 27;
+
+  static Rect? _area;
+  static double _scale = 1.0;
+  static double? _tabTop;
+
+  static double _tabTopPx() {
+    final area = _area!;
+    final th = (kMikzfixCmTabSize.height * _scale).roundToDouble();
+    final top = _tabTop ??
+        area.bottom - th - (_kBottomMargin * _scale).roundToDouble();
+    _tabTop = top.clamp(area.top, area.bottom - th).toDouble();
+    return _tabTop!;
+  }
+
+  static double _panelTopFor(double tabTop, double panelH) {
+    final area = _area!;
+    final th = (kMikzfixCmTabSize.height * _scale).roundToDouble();
+    final top =
+        tabTop + th / 2 - (_kHeaderLogoCenter * _scale).roundToDouble();
+    return top.clamp(area.top, max(area.top, area.bottom - panelH - (kMikzfixCmEdgeGap * _scale).roundToDouble())).toDouble();
+  }
+
+  static bool _dragMoving = false;
+  static double _dragPending = 0;
+
+  /// Drag of the tab or of the panel header: only up and down, the window stays on the
+  /// right edge. Moves the shared anchor, so the other state opens at the same height.
+  static Future<void> dragBy(double dyLogical) async {
+    if (!isWindows || _area == null || sliding.value) return;
+    _dragPending += dyLogical * _scale;
+    if (_dragMoving) return;
+    _dragMoving = true;
+    try {
+      while (_dragPending != 0) {
+        final dy = _dragPending;
+        _dragPending = 0;
+        final area = _area!;
+        final th = (kMikzfixCmTabSize.height * _scale).roundToDouble();
+        if (collapsed.value) {
+          _tabTop = (_tabTopPx() + dy).clamp(area.top, area.bottom - th).toDouble();
+          final x = area.right - (kMikzfixCmTabSize.width * _scale).roundToDouble();
+          await windowManager.setPosition(Offset(x, _tabTop!),
+              ignoreDevicePixelRatio: true);
+        } else {
+          final size = _targetSize();
+          final w = min((size.width * _scale).roundToDouble(), area.width);
+          final h = min((size.height * _scale).roundToDouble(), area.height);
+          final x = area.right - w - (kMikzfixCmEdgeGap * _scale).roundToDouble();
+          final panelTop = (_panelTopFor(_tabTopPx(), h) + dy)
+              .clamp(area.top, max(area.top, area.bottom - h - (kMikzfixCmEdgeGap * _scale).roundToDouble()))
+              .toDouble();
+          // Back to the anchor: the tab collapses where the panel was left.
+          _tabTop = (panelTop +
+                  (_kHeaderLogoCenter * _scale).roundToDouble() -
+                  th / 2)
+              .clamp(area.top, area.bottom - th)
+              .toDouble();
+          await windowManager.setPosition(Offset(x, panelTop),
+              ignoreDevicePixelRatio: true);
+        }
+      }
+    } catch (e) {
+      debugPrint('mikzfix cm dock: drag failed: $e');
+    } finally {
+      _dragMoving = false;
+    }
   }
 
   /// Moves the window horizontally (physical pixels) with an ease-out over ~220 ms.
@@ -345,12 +427,16 @@ class MikzfixCmEdgeTab extends StatelessWidget {
           child: Semantics(
             button: true,
             label: translate('mikzfix_cm_expand'),
-            child: Material(
-              color: MikzfixCmColors.brand,
-              child: InkWell(
-                onTap: () => MikzfixCmDock.expand(),
-                child: const Center(
-                  child: MikzfixCmLogoTile(size: 26, radius: 6, padding: 2),
+            // Click opens the panel; dragging up or down moves the tab along the edge.
+            child: GestureDetector(
+              onVerticalDragUpdate: (d) => MikzfixCmDock.dragBy(d.delta.dy),
+              child: Material(
+                color: MikzfixCmColors.brand,
+                child: InkWell(
+                  onTap: () => MikzfixCmDock.expand(),
+                  child: const Center(
+                    child: MikzfixCmLogoTile(size: 26, radius: 6, padding: 2),
+                  ),
                 ),
               ),
             ),
@@ -369,7 +455,10 @@ class MikzfixCmHeaderBar extends StatelessWidget {
   Widget build(BuildContext context) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onPanStart: (_) => windowManager.startDragging(),
+      // Windows: up/down only, it stays docked (and the tab follows). Elsewhere: free move.
+      onVerticalDragUpdate:
+          isWindows ? (d) => MikzfixCmDock.dragBy(d.delta.dy) : null,
+      onPanStart: isWindows ? null : (_) => windowManager.startDragging(),
       child: Container(
         height: 54,
         color: MikzfixCmColors.brand,
