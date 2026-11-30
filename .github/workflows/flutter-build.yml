@@ -63,6 +63,10 @@ env:
   VCPKG_COMMIT_ID: "120deac3062162151622ca4860575a33844ba10b"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
   VERSION: "1.4.9"
+  # mikzfix: build number baked into the binary (version 1.4.9-mfN, see docs/ATUALIZACOES.md).
+  # The run number of the calling workflow (playground = test builds); the automatic updater
+  # compares it, so it must only grow. Linux builds in a container: exported there too.
+  MIKZFIX_BUILD: "${{ github.run_number }}"
   NDK_VERSION: "r28c"
   #signing keys env variable checks
   ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
@@ -378,7 +382,9 @@ jobs:
           Copy-Item -Recurse -Force ./rustdesk ./rustdesk-msi
           Rename-Item ./rustdesk-msi/rustdesk.exe "MikzFix Remote.exe"
           pushd ./res/msi
-          python preprocess.py --arp -d ../../rustdesk-msi --app-name "MikzFix Remote" --manufacturer "MikzFix"
+          # mikzfix: ProductVersion 1.4.9.<MIKZFIX_BUILD> (shown in Apps and Features). Upgrades
+          # still go through MajorUpgrade with AllowSameVersionUpgrades (MSI ignores the 4th field).
+          python preprocess.py --arp -d ../../rustdesk-msi --app-name "MikzFix Remote" --manufacturer "MikzFix" --revision-version $env:MIKZFIX_BUILD
           nuget restore msi.sln
           $msiPlatform = if ('${{ matrix.job.arch }}' -eq 'aarch64') { 'ARM64' } else { 'x64' }
           msbuild msi.sln -p:Configuration=Release -p:Platform=$msiPlatform /p:TargetVersion=Windows10
@@ -1638,6 +1644,8 @@ jobs:
               export JOBS=""
             fi
             echo $JOBS
+            # mikzfix: the container does not get the workflow env; same build number as the rest.
+            export MIKZFIX_BUILD="${{ github.run_number }}"
             cargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste --release
             rm -rf target/release/deps target/release/build
             rm -rf ~/.cargo

@@ -28,6 +28,13 @@ jobs:
         run: |
           echo "This workflow must not publish to nightly."
           exit 1
+      # mikzfix: test builds never go straight to production; only publicar-producao.yml
+      # writes that release, after Miguel approves a test build.
+      - name: Refuse the production tag
+        if: ${{ inputs.upload-tag == 'mikzfix-remote-producao' }}
+        run: |
+          echo "Test builds must not publish to mikzfix-remote-producao (use publicar-producao)."
+          exit 1
   run-test-build:
     needs: [guard]
     uses: ./.github/workflows/flutter-build.yml
@@ -39,3 +46,31 @@ jobs:
       macos-arm-only: ${{ inputs.macos-arm-only }}
       extras: false
       ios: ${{ inputs.ios }}
+  # mikzfix: records which files of the prerelease this full run produced, and its version
+  # (1.4.9-mf<run number>). publicar-producao.yml promotes only files listed here, so a later
+  # partial run that replaced one of them is caught instead of mixing two builds. The run
+  # creation time (not the attempt start) so a re-run of failed jobs keeps the earlier files.
+  registar-versao:
+    needs: [run-test-build]
+    if: ${{ !inputs.macos-arm-only }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: mikzfix-versao.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.upload-tag }}
+          BUILD: ${{ github.run_number }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          base=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          inicio=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .created_at)
+          gh api "repos/$REPO/releases/tags/$TAG" > release.json
+          python3 .github/mikzfix/publicar.py registar release.json "$base" "$BUILD" "$inicio" "$COMMIT" "$RUN_ID" "$TAG" > mikzfix-versao.json
+          cat mikzfix-versao.json
+          gh release upload "$TAG" mikzfix-versao.json --clobber
