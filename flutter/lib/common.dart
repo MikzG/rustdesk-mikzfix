@@ -4205,7 +4205,9 @@ void earlyAssert() {
 
 void checkUpdate() {
   if (!isWeb) {
-    if (!bind.isCustomClient()) {
+    // mikzfix: also for our build; the Rust side checks mikzfix.tech instead of RustDesk.
+    // On desktop our card reads the state itself; the mobile bar uses updateUrl.
+    {
       platformFFI.registerEventHandler(
           kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,
           (Map<String, dynamic> evt) async {

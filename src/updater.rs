@@ -138,14 +138,32 @@ fn start_auto_update_check() -> Sender<UpdateMsg> {
     return tx;
 }
 
+/// mikzfix: our build checks mikzfix.tech about every 12 h with jitter (upstream: once a day).
+fn normal_check_interval() -> Duration {
+    if crate::is_custom_client() {
+        crate::mikzfix_update::atraso_intervalo()
+    } else {
+        DUR_ONE_DAY
+    }
+}
+
+fn first_check_delay() -> Duration {
+    if crate::is_custom_client() {
+        crate::mikzfix_update::atraso_primeira()
+    } else {
+        INITIAL_CHECK_DELAY
+    }
+}
+
 fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
-    std::thread::sleep(INITIAL_CHECK_DELAY);
+    std::thread::sleep(first_check_delay());
+    let mut check_interval = normal_check_interval();
     if let Err(e) = check_update(false) {
         log::error!("Error checking for updates: {}", e);
+        check_interval = RETRY_INTERVAL;
     }
 
     let mut last_check_time = Instant::now();
-    let mut check_interval = DUR_ONE_DAY;
     loop {
         let recv_res = rx_msg.recv_timeout(check_interval);
         match &recv_res {
@@ -164,7 +182,7 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
                     check_interval = RETRY_INTERVAL;
                 } else {
                     last_check_time = Instant::now();
-                    check_interval = DUR_ONE_DAY;
+                    check_interval = normal_check_interval();
                 }
             }
             Ok(UpdateMsg::Exit) => break,
@@ -177,6 +195,13 @@ fn check_update(manually: bool) -> ResultType<()> {
     // The shared check_update() path is only used for manual update checks from the GUI.
     #[cfg(target_os = "macos")]
     if !manually {
+        return Ok(());
+    }
+    // mikzfix: our build never asks the RustDesk update service.
+    if crate::is_custom_client() {
+        #[cfg(target_os = "windows")]
+        return mikzfix_check_update_windows(manually);
+        #[cfg(not(target_os = "windows"))]
         return Ok(());
     }
     #[cfg(target_os = "windows")]
@@ -352,6 +377,82 @@ fn update_new_version(update_msi: bool, version: &str, file_path: &PathBuf) {
     }
 }
 
+/// mikzfix: silent upgrade of an MSI install from our production manifest. Runs in the
+/// installed service (SYSTEM). The MSI is run with `/qn` and no MIKZFIX_* properties, so the
+/// customer's choices (unattended access, start at login) and the service stay as they are.
+/// Installs done without the MSI only get the card in the window (link to the site).
+#[cfg(target_os = "windows")]
+fn mikzfix_check_update_windows(manually: bool) -> ResultType<()> {
+    use crate::mikzfix_update as mu;
+    if !(manually || config::Config::get_bool_option(config::keys::OPTION_ALLOW_AUTO_UPDATE)) {
+        log::info!("[mikzfix-update] atualizações automáticas desligadas neste PC");
+        return Ok(());
+    }
+    if !crate::platform::is_msi_installed().unwrap_or(false) {
+        log::info!("[mikzfix-update] instalado sem o MSI: só o aviso na janela");
+        return Ok(());
+    }
+    let manifesto = mu::buscar_manifesto()?;
+    let atual = mu::versao_atual();
+    let chave = mu::chave_plataforma("windows", std::env::consts::ARCH, true);
+    let (versao, ficheiro) = match mu::avaliar(&manifesto, atual, chave) {
+        mu::Oferta::Nenhuma => {
+            log::info!("[mikzfix-update] sem versão nova ({} é a atual)", atual);
+            return Ok(());
+        }
+        mu::Oferta::Nova {
+            versao,
+            ficheiro,
+            pode_instalar,
+            ..
+        } => {
+            if !pode_instalar {
+                log::info!(
+                    "[mikzfix-update] build local ({}): a versão {} não é instalada sozinha",
+                    atual,
+                    versao
+                );
+                return Ok(());
+            }
+            let Some(ficheiro) = ficheiro else {
+                log::info!("[mikzfix-update] a versão {} não tem ficheiro para {:?}", versao, chave);
+                return Ok(());
+            };
+            (versao, ficheiro)
+        }
+    };
+    // A new, unique file every time (never a file someone else could have left there).
+    let destino = std::env::temp_dir().join(format!(
+        "mikzfix-remote-{}-{:x}.msi",
+        versao,
+        mu::semente()
+    ));
+    if let Err(e) = mu::descarregar(&ficheiro, &destino) {
+        std::fs::remove_file(&destino).ok();
+        return Err(e);
+    }
+    // The download can take minutes: check again that nobody is connected.
+    if !has_no_active_conns() {
+        std::fs::remove_file(&destino).ok();
+        log::info!("[mikzfix-update] há uma sessão ativa: a versão {} fica para depois", versao);
+        return Ok(());
+    }
+    let Some(caminho) = destino.to_str() else {
+        std::fs::remove_file(&destino).ok();
+        bail!("[mikzfix-update] caminho do MSI inválido: {}", destino.display());
+    };
+    log::info!("[mikzfix-update] a instalar {} (era {})", versao, atual);
+    mu::marcar_a_instalar(&versao);
+    let resultado = crate::platform::update_me_msi(caminho, true);
+    // Usually not reached on success: the upgrade stops this service.
+    std::fs::remove_file(&destino).ok();
+    if let Err(e) = &resultado {
+        log::error!("[mikzfix-update] o MSI da versão {} falhou: {}", versao, e);
+        mu::limpar_marcador();
+    }
+    resultado
+}
+
 pub fn get_update_download_file_from_url(url: &str) -> Option<PathBuf> {
     let parsed = url::Url::parse(url).ok()?;
     // Check the raw prefix before Url normalizes default ports.
@@ -496,9 +597,9 @@ pub fn start_auto_update_macos() {
         .name("rustdesk-auto-update".to_owned())
         .spawn(|| {
             log::info!("[root-update] Auto-update scheduler thread started.");
-            std::thread::sleep(INITIAL_CHECK_DELAY);
+            std::thread::sleep(first_check_delay());
             wait_for_failed_update_retry();
-            let mut interval = DUR_ONE_DAY;
+            let mut interval;
             loop {
                 log::info!("[root-update] Running scheduled update check...");
                 let no_active_conns = has_no_active_conns_ipc();
@@ -514,7 +615,7 @@ pub fn start_auto_update_macos() {
                                 // failure interval until the new daemon replaces us.
                                 interval = RETRY_INTERVAL;
                             } else {
-                                interval = DUR_ONE_DAY;
+                                interval = normal_check_interval();
                             }
                         }
                         Err(e) => {
@@ -537,10 +638,6 @@ pub fn check_update_as_root() -> ResultType<bool> {
     // Allow-auto-update setting
     if !config::Config::get_bool_option(config::keys::OPTION_ALLOW_AUTO_UPDATE) {
         log::info!("[root-update] Auto update is disabled, skipping.");
-        return Ok(false);
-    }
-    if crate::is_custom_client() {
-        log::info!("[root-update] Custom client detected, skipping stock update.");
         return Ok(false);
     }
     // Clean up only old temp dirs from previous failed updates. The detached
@@ -576,6 +673,10 @@ pub fn check_update_as_root() -> ResultType<bool> {
                 }
             }
         }
+    }
+    // mikzfix: our build updates only from the production manifest on mikzfix.tech.
+    if crate::is_custom_client() {
+        return mikzfix_check_update_as_root();
     }
     if let Err(e) = do_check_software_update() {
         bail!("[root-update] Failed to check for software update: {}", e);
@@ -650,6 +751,81 @@ pub fn check_update_as_root() -> ResultType<bool> {
     // Clean up download directory
     if let Err(e) = std::fs::remove_dir_all(&private_tmp) {
         log::warn!("[root-update] Failed to remove temp dir {}: {}", private_tmp, e);
+    }
+    result.map(|_| true)
+}
+
+/// mikzfix: silent macOS update from our production manifest (called with the update lock held
+/// and auto-update on). Same download hardening as above (private mktemp dir, new file), plus
+/// size and sha256 from the manifest before the DMG is opened.
+#[cfg(target_os = "macos")]
+fn mikzfix_check_update_as_root() -> ResultType<bool> {
+    use crate::mikzfix_update as mu;
+    let manifesto = mu::buscar_manifesto()?;
+    let atual = mu::versao_atual();
+    let chave = mu::chave_plataforma("macos", std::env::consts::ARCH, false);
+    let (versao, ficheiro) = match mu::avaliar(&manifesto, atual, chave) {
+        mu::Oferta::Nenhuma => {
+            log::info!("[mikzfix-update] sem versão nova ({} é a atual)", atual);
+            return Ok(false);
+        }
+        mu::Oferta::Nova {
+            versao,
+            ficheiro,
+            pode_instalar,
+            ..
+        } => {
+            if !pode_instalar {
+                log::info!(
+                    "[mikzfix-update] build local ({}): a versão {} não é instalada sozinha",
+                    atual,
+                    versao
+                );
+                return Ok(false);
+            }
+            let Some(ficheiro) = ficheiro else {
+                log::info!("[mikzfix-update] a versão {} não tem ficheiro para {:?}", versao, chave);
+                return Ok(false);
+            };
+            (versao, ficheiro)
+        }
+    };
+    let private_tmp_output = std::process::Command::new("/usr/bin/mktemp")
+        .args(["-d", "/tmp/.rustdeskdownload-XXXXXX"])
+        .output()?;
+    if !private_tmp_output.status.success() {
+        bail!(
+            "[mikzfix-update] mktemp falhou: {}",
+            String::from_utf8_lossy(&private_tmp_output.stderr).trim()
+        );
+    }
+    let private_tmp = String::from_utf8(private_tmp_output.stdout)
+        .map_err(|err| hbb_common::anyhow::anyhow!("[mikzfix-update] mktemp: {}", err))?
+        .trim()
+        .to_owned();
+    if private_tmp.is_empty() {
+        bail!("[mikzfix-update] mktemp não devolveu pasta");
+    }
+    std::fs::set_permissions(&private_tmp, std::fs::Permissions::from_mode(0o700))?;
+    let file_path = PathBuf::from(&private_tmp).join("MikzFix_RemoteDesk.dmg");
+    if let Err(e) = mu::descarregar(&ficheiro, &file_path) {
+        let _ = std::fs::remove_dir_all(&private_tmp);
+        return Err(e);
+    }
+    if !has_no_active_conns_ipc() {
+        let _ = std::fs::remove_dir_all(&private_tmp);
+        bail!("[mikzfix-update] sessão ativa durante o download, fica para depois");
+    }
+    log::info!("[mikzfix-update] a instalar {} (era {})", versao, atual);
+    mu::marcar_a_instalar(&versao);
+    // The staged bundle must say CFBundleShortVersionString = the base version (1.4.9).
+    let result =
+        crate::platform::update_from_dmg_as_root(&file_path.to_string_lossy(), &versao.base());
+    if let Err(e) = std::fs::remove_dir_all(&private_tmp) {
+        log::warn!("[mikzfix-update] não apaguei {}: {}", private_tmp, e);
+    }
+    if result.is_err() {
+        mu::limpar_marcador();
     }
     result.map(|_| true)
 }

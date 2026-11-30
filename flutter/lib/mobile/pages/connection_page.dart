@@ -138,9 +138,10 @@ class _ConnectionPageState extends State<ConnectionPage> {
             child: Container(
                 alignment: AlignmentDirectional.center,
                 width: double.infinity,
-                color: Colors.pinkAccent,
+                // mikzfix: theme colour and our text (the new version comes from mikzfix.tech).
+                color: Theme.of(context).colorScheme.primary,
                 padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(translate('Download new version'),
+                child: Text(translate('mikzfix_update_mobile'),
                     style: const TextStyle(
                         color: Colors.white, fontWeight: FontWeight.bold))));
   }

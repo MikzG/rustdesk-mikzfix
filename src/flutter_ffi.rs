@@ -2844,6 +2844,12 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::is_permanent_password_set().to_string();
     } else if key == "local-permanent-password-set" {
         return ui_interface::is_local_permanent_password_set().to_string();
+    } else if key == "mikzfix-update" {
+        // mikzfix: state of the automatic update for the card in the window (JSON).
+        return crate::mikzfix_update::estado_para_janela();
+    } else if key == "mikzfix-version" {
+        // mikzfix: "1.4.9-mf42" (version + CI build number) for About.
+        return crate::mikzfix_update::versao_texto();
     } else {
         if key.starts_with("download-data-") {
             let id = key.replace("download-data-", "");

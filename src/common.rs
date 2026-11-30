@@ -940,6 +940,8 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 
 pub fn check_software_update() {
     if is_custom_client() {
+        // mikzfix: our manifest on mikzfix.tech, never the RustDesk update service.
+        crate::mikzfix_update::iniciar_verificacao_janela();
         return;
     }
     let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
@@ -2107,6 +2109,8 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
+    // mikzfix: automatic updates on by default (before any custom.txt can override it).
+    crate::mikzfix_update::ligar_por_omissao();
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());

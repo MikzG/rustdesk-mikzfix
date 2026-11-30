@@ -4,6 +4,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const kMikzfixSourceUrl = 'https://github.com/MikzG/rustdesk-mikzfix';
@@ -26,6 +27,12 @@ class MikzfixAboutView extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final muted = theme.textTheme.bodySmall?.color?.withOpacity(0.7);
+    // mikzfix: version with the CI build number (1.4.9-mf42), the one the updater compares.
+    var version = this.version;
+    try {
+      final v = bind.mainGetCommonSync(key: 'mikzfix-version');
+      if (v.isNotEmpty) version = v;
+    } catch (_) {}
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,

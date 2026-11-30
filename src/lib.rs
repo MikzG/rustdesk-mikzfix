@@ -59,6 +59,9 @@ mod whiteboard;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod updater;
 
+// mikzfix: automatic updates from mikzfix.tech (manifest, checks, card in the window).
+pub mod mikzfix_update;
+
 mod ui_cm_interface;
 mod ui_interface;
 mod ui_session_interface;

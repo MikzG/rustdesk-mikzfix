@@ -27,6 +27,7 @@ import 'package:window_size/window_size.dart' as window_size;
 import '../widgets/button.dart';
 import '../widgets/mikzfix_access.dart';
 import '../widgets/mikzfix_mac_permissions.dart';
+import '../widgets/mikzfix_update.dart';
 
 class DesktopHomePage extends StatefulWidget {
   const DesktopHomePage({Key? key}) : super(key: key);
@@ -96,6 +97,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       if (!isOutgoingOnly) buildPasswordBoard(context),
       // mikzfix: unattended access switch (Settings are locked without login).
       if (!isOutgoingOnly && mikzfixServiceReady()) const MikzfixAccessCard(),
+      // mikzfix: automatic updates from mikzfix.tech (available / installing).
+      const MikzfixUpdateCard(),
       FutureBuilder<Widget>(
         future: Future.value(
             Obx(() => buildHelpCards(stateGlobal.updateUrl.value))),
