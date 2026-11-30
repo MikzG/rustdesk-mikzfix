@@ -1,0 +1,143 @@
+name: publicar-producao
+
+# mikzfix: promotes a TEST prerelease that Miguel approved to production, WITHOUT rebuilding.
+# Downloads that prerelease's files, checks they all come from the one full build recorded in
+# its mikzfix-versao.json, computes sha256, writes latest.json (the manifest the app reads from
+# https://mikzfix.tech/downloads/mikzfix-remote/latest.json) and uploads everything to the
+# `mikzfix-remote-producao` release. The site (cron sync-mikzfix-remote-builds.sh) copies that
+# release to mikzfix.tech; the installed PCs then update themselves.
+# Never touches `nightly`, never builds, never publishes a version that is not newer.
+#
+# workflow_dispatch only works when this file also exists on the default branch (master).
+on:
+  workflow_dispatch:
+    inputs:
+      tag-teste:
+        description: "Prerelease de teste aprovada (ex.: mikzfix-remote-v5-test)"
+        required: true
+        type: string
+      notas-pt:
+        description: "Notas da versão em pt-PT (opcional)"
+        type: string
+        default: ""
+      notas-en:
+        description: "Release notes in English (optional)"
+        type: string
+        default: ""
+      versao-minima:
+        description: "Versão mínima suportada, ex.: 1.4.9-mf8 (opcional, só informativa)"
+        type: string
+        default: ""
+      permitir-parcial:
+        description: "Publicar mesmo que falte uma plataforma (a que falta fica como está no site; o MSI do Windows é sempre obrigatório)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mikzfix-publicar-producao
+  cancel-in-progress: false
+
+env:
+  PRODUCAO: mikzfix-remote-producao
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Guardas
+        env:
+          TAG: ${{ inputs.tag-teste }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            nightly|"$PRODUCAO") echo "Recusado: $TAG nunca é a origem."; exit 1 ;;
+          esac
+          if ! [[ "$TAG" =~ ^mikzfix-remote-[A-Za-z0-9._-]+-test$ ]]; then
+            echo "A origem tem de ser uma prerelease de teste mikzfix-remote-...-test (recebi: $TAG)."
+            exit 1
+          fi
+          python3 .github/mikzfix/test_publicar.py
+
+      - name: Prerelease de teste e o registo do build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag-teste }}
+          REPO: ${{ github.repository }}
+          PARCIAL: ${{ inputs.permitir-parcial }}
+        run: |
+          set -euo pipefail
+          mkdir -p teste producao saida
+          gh api "repos/$REPO/releases/tags/$TAG" > teste/release.json
+          if [ "$(jq -r .prerelease teste/release.json)" != "true" ]; then
+            echo "$TAG não é uma prerelease."; exit 1
+          fi
+          if ! gh release download "$TAG" -R "$REPO" -p mikzfix-versao.json -D teste; then
+            echo "$TAG não tem mikzfix-versao.json: só se promove um build completo do playground com a versão registada."
+            exit 1
+          fi
+          python3 .github/mikzfix/publicar.py escolher teste/release.json teste/mikzfix-versao.json "$PARCIAL" > teste/escolha.json
+          cat teste/escolha.json
+          for n in $(jq -r '.[].origem' teste/escolha.json); do
+            gh release download "$TAG" -R "$REPO" -p "$n" -D teste
+          done
+          ls -la teste
+
+      - name: Produção atual (a nova versão tem de ser mais recente)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$PRODUCAO" -R "$REPO" > /dev/null 2>&1; then
+            gh release download "$PRODUCAO" -R "$REPO" -p latest.json -D producao || true
+          fi
+          if [ -f producao/latest.json ]; then
+            echo "Produção atual: $(jq -r .version producao/latest.json)"
+          else
+            echo "Ainda não há versão de produção."
+          fi
+
+      - name: Gerar latest.json
+        env:
+          NOTAS_PT: ${{ inputs.notas-pt }}
+          NOTAS_EN: ${{ inputs.notas-en }}
+          MINIMA: ${{ inputs.versao-minima }}
+        run: |
+          set -euo pipefail
+          atual=producao/latest.json
+          [ -f "$atual" ] || atual=-
+          python3 .github/mikzfix/publicar.py gerar teste/escolha.json teste/mikzfix-versao.json teste "$atual" saida
+          ls -la saida
+
+      - name: Publicar em mikzfix-remote-producao
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$PRODUCAO" -R "$REPO" > /dev/null 2>&1; then
+            gh release create "$PRODUCAO" -R "$REPO" \
+              --title "MikzFix Remote (produção)" \
+              --notes-file saida/notas.md \
+              --target "$(jq -r .commit teste/mikzfix-versao.json)" \
+              --latest=false
+          fi
+          # The files first, latest.json last: the site syncs when latest.json changes, and
+          # checks every file against it, so a half-finished upload is never served.
+          for f in saida/MikzFix_RemoteDesk_* saida/mikzfix-versao.json; do
+            gh release upload "$PRODUCAO" -R "$REPO" "$f" --clobber
+          done
+          gh release upload "$PRODUCAO" -R "$REPO" saida/latest.json --clobber
+          gh release edit "$PRODUCAO" -R "$REPO" --notes-file saida/notas.md
+          {
+            echo "## MikzFix Remote $(jq -r .version saida/latest.json) publicado em produção"
+            echo
+            cat saida/notas.md
+            echo
+            echo "O site copia esta release em até 15 minutos (cron do servidor)."
+          } >> "$GITHUB_STEP_SUMMARY"
