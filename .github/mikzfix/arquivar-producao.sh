@@ -22,7 +22,9 @@ cria_arquivo() {  # $1 pasta (latest.json, latest.json.sig, ficheiros), $2 versÃ
   # NOTE: called from "if ! atual", where set -e does not apply: every step checks itself
   local pasta=$1 v=$2 tag="$PRODUCAO-$2" commit alvo=() ficheiros=()
   commit=$(jq -r '.commit // ""' "$pasta/latest.json")
-  if [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then alvo=(--target "$commit"); fi
+  # no --target: the GITHUB_TOKEN cannot create a tag on a commit whose workflows differ
+  # from the default branch (HTTP 403); the source commit stays recorded in latest.json
+  : "$commit"
   python3 "$AQUI/publicar.py" ficheiros "$pasta/latest.json" > "$pasta/.nomes" || return 1
   while IFS= read -r n; do ficheiros+=("$pasta/$n"); done < "$pasta/.nomes"
   [ -f "$pasta/mikzfix-versao.json" ] && ficheiros+=("$pasta/mikzfix-versao.json")
