@@ -15,8 +15,24 @@ Subcommands (all inputs are files or plain arguments, nothing is fetched here):
             <pasta de saída>
       Hashes the files, copies them with the stable site names and writes latest.json (the
       manifest the app reads from https://mikzfix.tech/downloads/mikzfix-remote/latest.json)
-      and notas.md. Refuses a version that is not newer than the current production one.
+      and notas.md. Refuses a version that is not newer than the current production one, nor
+      than the highest version ever published (MAIOR_PUBLICADA, from the archive): after a
+      rollback, the bad version (or an older one) can never be published again.
       Notes and the minimum version come from the environment (NOTAS_PT, NOTAS_EN, MINIMA).
+
+  maior     <ficheiro com uma tag por linha>
+      Prints the highest version among the archive tags mikzfix-remote-producao-<versão>
+      (empty when there is none).
+
+  ficheiros <latest.json>
+      Prints the stable file names a latest.json points to (one per line).
+
+  conferir  <pasta> <versão esperada ou -> <latest.json da produção atual ou ->
+      Checks an archived production (latest.json + files in <pasta>): the version is the
+      expected one, every file named in latest.json is there with its size and sha256. With
+      the current production given, the archived version must be OLDER (rollback only; the
+      "must be newer" rule stays for normal publishes). Prints the file names. The signature
+      is checked separately (assinatura.py verificar).
 """
 import datetime
 import hashlib
@@ -122,7 +138,75 @@ def sha256(caminho):
     return h.hexdigest()
 
 
-def gerar(escolha, versao_json, pasta, atual, saida, notas_pt="", notas_en="", minima="", agora=None):
+PREFIXO_ARQUIVO = "mikzfix-remote-producao-"
+NOME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+
+
+def maior_arquivada(tags):
+    """The highest version among archive tags (mikzfix-remote-producao-<versão>), or None."""
+    melhor = None
+    for t in tags:
+        t = t.strip()
+        if not t.startswith(PREFIXO_ARQUIVO):
+            continue
+        try:
+            v = versao(t[len(PREFIXO_ARQUIVO):])
+        except Erro:
+            continue
+        if v[3] > 0 and (melhor is None or v > melhor):
+            melhor = v
+    return melhor
+
+
+def ficheiros_do_latest(latest):
+    """{stable name: (sha256, size)} from a latest.json, with the same rules as the site sync."""
+    plats = latest.get("platforms") if isinstance(latest, dict) else None
+    if not isinstance(plats, dict) or not plats:
+        raise Erro("latest.json sem plataformas")
+    out = {}
+    for chave, e in plats.items():
+        url = e.get("url") if isinstance(e, dict) else None
+        if not isinstance(url, str) or not url.startswith(PREFIXO):
+            raise Erro(f"{chave}: endereço fora de {PREFIXO}")
+        nome = url[len(PREFIXO):].split("?")[0]
+        if not NOME_RE.match(nome) or nome not in {d for d, _ in MAPA.values()}:
+            raise Erro(f"{chave}: ficheiro {nome!r} não é um dos nomes do site")
+        sha, size = e.get("sha256"), e.get("size")
+        if not isinstance(sha, str) or not re.match(r"^[0-9a-f]{64}$", sha) or not isinstance(size, int) or size <= 0:
+            raise Erro(f"{chave}: sha256 ou tamanho inválido")
+        if nome in out:
+            raise Erro(f"{nome} aparece duas vezes")
+        out[nome] = (sha, size)
+    return out
+
+
+def conferir(pasta, esperada, atual):
+    """Checks an archived production before a rollback. Returns the file names (plus latest.json)."""
+    latest = ler(os.path.join(pasta, "latest.json"))
+    if latest.get("app") != APP:
+        raise Erro("o latest.json do arquivo não é do mikzfix-remote")
+    v = versao(latest.get("version"))
+    if esperada and v != versao(esperada):
+        raise Erro(f"o arquivo tem a versão {texto_versao(v)}, pedida {esperada}")
+    if atual is not None:
+        a = versao(atual.get("version"))
+        if v >= a:
+            raise Erro(f"{texto_versao(v)} não é mais antiga do que a produção atual ({texto_versao(a)}): "
+                       "para subir de versão usa a publicação normal")
+    nomes = []
+    for nome, (sha, size) in sorted(ficheiros_do_latest(latest).items()):
+        f = os.path.join(pasta, nome)
+        if not os.path.isfile(f):
+            raise Erro(f"{nome} está no latest.json mas não no arquivo")
+        if os.path.getsize(f) != size or sha256(f) != sha:
+            raise Erro(f"{nome}: tamanho ou sha256 diferente do latest.json")
+        nomes.append(nome)
+    if not os.path.isfile(os.path.join(pasta, "latest.json.sig")):
+        raise Erro("o arquivo não tem latest.json.sig")
+    return nomes
+
+
+def gerar(escolha, versao_json, pasta, atual, saida, notas_pt="", notas_en="", minima="", agora=None, maior=""):
     nova = versao(versao_json["version"])
     if nova[3] <= 0:
         raise Erro("a versão de produção tem de ter número de build")
@@ -130,6 +214,11 @@ def gerar(escolha, versao_json, pasta, atual, saida, notas_pt="", notas_en="", m
         anterior = versao(atual.get("version"))
         if nova <= anterior:
             raise Erro(f"{texto_versao(nova)} não é mais recente do que a produção atual ({texto_versao(anterior)})")
+    if maior.strip():
+        m = versao(maior)
+        if nova <= m:
+            raise Erro(f"{texto_versao(nova)} não é mais recente do que a maior versão já publicada ({texto_versao(m)}): "
+                       "os PCs que já a têm nunca descem, por isso a correção tem de ter um número maior")
     if minima.strip():
         m = versao(minima)
         if m > nova:
@@ -203,8 +292,20 @@ def main(argv):
         elif cmd == "gerar" and len(argv) == 7:
             atual = None if argv[5] == "-" or not os.path.exists(argv[5]) else ler(argv[5])
             r = gerar(ler(argv[2]), ler(argv[3]), argv[4], atual, argv[6],
-                      os.environ.get("NOTAS_PT", ""), os.environ.get("NOTAS_EN", ""), os.environ.get("MINIMA", ""))
+                      os.environ.get("NOTAS_PT", ""), os.environ.get("NOTAS_EN", ""), os.environ.get("MINIMA", ""),
+                      maior=os.environ.get("MAIOR_PUBLICADA", ""))
             print(json.dumps(r, ensure_ascii=False, indent=2))
+        elif cmd == "maior" and len(argv) == 3:
+            with open(argv[2], encoding="utf-8") as f:
+                m = maior_arquivada(f.read().splitlines())
+            print(texto_versao(m) if m else "")
+        elif cmd == "ficheiros" and len(argv) == 3:
+            for nome in sorted(ficheiros_do_latest(ler(argv[2]))):
+                print(nome)
+        elif cmd == "conferir" and len(argv) == 5:
+            atual = None if argv[4] == "-" or not os.path.exists(argv[4]) else ler(argv[4])
+            for nome in conferir(argv[2], "" if argv[3] == "-" else argv[3], atual):
+                print(nome)
         else:
             print(__doc__)
             return 2

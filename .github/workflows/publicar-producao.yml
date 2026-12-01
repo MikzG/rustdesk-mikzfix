@@ -1,4 +1,8 @@
 name: publicar-producao
+run-name: >-
+  ${{ inputs.reverter-para != '' && format('reverter para {0}', inputs.reverter-para)
+  || (inputs.arquivar-atual && 'arquivar a produção atual'
+  || format('publicar {0}', inputs.tag-teste)) }}${{ inputs.pedido-painel != '' && format(' [painel {0}]', inputs.pedido-painel) || '' }}
 
 # mikzfix: promotes a TEST prerelease that Miguel approved to production, WITHOUT rebuilding.
 # Downloads that prerelease's files, checks they all come from the one full build recorded in
@@ -6,16 +10,26 @@ name: publicar-producao
 # https://mikzfix.tech/downloads/mikzfix-remote/latest.json) and uploads everything to the
 # `mikzfix-remote-producao` release. The site (cron sync-mikzfix-remote-builds.sh) copies that
 # release to mikzfix.tech; the installed PCs then update themselves.
-# Never touches `nightly`, never builds, never publishes a version that is not newer.
+# Never touches `nightly`, never builds, never publishes a version that is not newer (than the
+# current production AND than any version ever published).
+#
+# Every production is also archived as `mikzfix-remote-producao-<versão>` (same bytes, same signed
+# latest.json). Three modes, exactly one per run:
+#   tag-teste       publish a test prerelease (archives the current production first if missing)
+#   reverter-para   the SITE goes back to an archived version: restores its files and its signed
+#                   latest.json into mikzfix-remote-producao (no "must be newer" check here; the
+#                   app never downgrades, so PCs that already updated keep their version)
+#   arquivar-atual  only archives what mikzfix-remote-producao serves now (backfill)
+# The MikzFix Remote panel (rdapi.mikzfix.tech/painel) dispatches the first two with pedido-painel.
 #
 # workflow_dispatch only works when this file also exists on the default branch (master).
 on:
   workflow_dispatch:
     inputs:
       tag-teste:
-        description: "Prerelease de teste aprovada (ex.: mikzfix-remote-v5-test)"
-        required: true
+        description: "Publicar: prerelease de teste aprovada (ex.: mikzfix-remote-v5-test)"
         type: string
+        default: ""
       notas-pt:
         description: "Notas da versão em pt-PT (opcional)"
         type: string
@@ -32,6 +46,18 @@ on:
         description: "Publicar mesmo que falte uma plataforma (a que falta fica como está no site; o MSI do Windows é sempre obrigatório)"
         type: boolean
         default: false
+      reverter-para:
+        description: "Voltar atrás: versão arquivada que o site passa a servir (ex.: 1.4.9-mf8). Deixar vazio para publicar."
+        type: string
+        default: ""
+      arquivar-atual:
+        description: "Só arquivar a produção atual em mikzfix-remote-producao-<versão> (sem publicar nada)"
+        type: boolean
+        default: false
+      pedido-painel:
+        description: "Uso interno do painel (identifica a corrida)"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -44,24 +70,70 @@ env:
   PRODUCAO: mikzfix-remote-producao
 
 jobs:
+  modo:
+    runs-on: ubuntu-latest
+    outputs:
+      modo: ${{ steps.m.outputs.modo }}
+    steps:
+      - id: m
+        name: Guardas (um só modo)
+        env:
+          TAG: ${{ inputs.tag-teste }}
+          REVERTER: ${{ inputs.reverter-para }}
+          ARQUIVAR: ${{ inputs.arquivar-atual }}
+          PEDIDO: ${{ inputs.pedido-painel }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$PEDIDO" =~ ^[0-9a-f]{0,16}$ ]]; then echo "pedido-painel inválido"; exit 1; fi
+          n=0
+          [ -n "$TAG" ] && n=$((n+1))
+          [ -n "$REVERTER" ] && n=$((n+1))
+          [ "$ARQUIVAR" = true ] && n=$((n+1))
+          if [ "$n" != 1 ]; then
+            echo "Escolhe exatamente um: tag-teste (publicar), reverter-para (voltar atrás) ou arquivar-atual."; exit 1
+          fi
+          if [ -n "$TAG" ]; then
+            case "$TAG" in
+              nightly|"$PRODUCAO"|"$PRODUCAO"-*) echo "Recusado: $TAG nunca é a origem."; exit 1 ;;
+            esac
+            if ! [[ "$TAG" =~ ^mikzfix-remote-[A-Za-z0-9._-]+-test$ ]]; then
+              echo "A origem tem de ser uma prerelease de teste mikzfix-remote-...-test (recebi: $TAG)."; exit 1
+            fi
+            echo "modo=publicar" >> "$GITHUB_OUTPUT"
+          elif [ -n "$REVERTER" ]; then
+            if ! [[ "$REVERTER" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}-mf[1-9][0-9]{0,8}$ ]]; then
+              echo "reverter-para tem de ser uma versão como 1.4.9-mf8 (recebi: $REVERTER)."; exit 1
+            fi
+            echo "modo=reverter" >> "$GITHUB_OUTPUT"
+          else
+            echo "modo=arquivar" >> "$GITHUB_OUTPUT"
+          fi
+
+  arquivar:
+    needs: modo
+    if: needs.modo.outputs.modo == 'arquivar'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Testes
+        run: python3 .github/mikzfix/test_publicar.py
+      - name: Arquivar a produção atual
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          bash .github/mikzfix/arquivar-producao.sh atual erro | tee -a "$GITHUB_STEP_SUMMARY"
+
   publicar:
+    needs: modo
+    if: needs.modo.outputs.modo == 'publicar'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - name: Guardas
-        env:
-          TAG: ${{ inputs.tag-teste }}
-        run: |
-          set -euo pipefail
-          case "$TAG" in
-            nightly|"$PRODUCAO") echo "Recusado: $TAG nunca é a origem."; exit 1 ;;
-          esac
-          if ! [[ "$TAG" =~ ^mikzfix-remote-[A-Za-z0-9._-]+-test$ ]]; then
-            echo "A origem tem de ser uma prerelease de teste mikzfix-remote-...-test (recebi: $TAG)."
-            exit 1
-          fi
-          python3 .github/mikzfix/test_publicar.py
+      - name: Testes
+        run: python3 .github/mikzfix/test_publicar.py
 
       - name: Prerelease de teste e o registo do build
         env:
@@ -87,7 +159,7 @@ jobs:
           done
           ls -la teste
 
-      - name: Produção atual (a nova versão tem de ser mais recente)
+      - name: Produção atual e a maior versão já publicada (a nova tem de ser mais recente)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -101,6 +173,17 @@ jobs:
           else
             echo "Ainda não há versão de produção."
           fi
+          gh release list -R "$REPO" --limit 1000 --json tagName --jq '.[].tagName' > producao/tags.txt
+          python3 .github/mikzfix/publicar.py maior producao/tags.txt > producao/maior.txt
+          echo "Maior versão no arquivo: $(cat producao/maior.txt)"
+
+      - name: Arquivar a produção atual (se ainda não estiver)
+        # the productions published before the archive existed get archived here, so the site can
+        # always go back to the version this publish replaces
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash .github/mikzfix/arquivar-producao.sh atual aviso
 
       - name: Gerar latest.json
         env:
@@ -111,7 +194,7 @@ jobs:
           set -euo pipefail
           atual=producao/latest.json
           [ -f "$atual" ] || atual=-
-          python3 .github/mikzfix/publicar.py gerar teste/escolha.json teste/mikzfix-versao.json teste "$atual" saida
+          MAIOR_PUBLICADA=$(cat producao/maior.txt) python3 .github/mikzfix/publicar.py gerar teste/escolha.json teste/mikzfix-versao.json teste "$atual" saida
           ls -la saida
 
       - name: Assinar latest.json (Ed25519)
@@ -163,4 +246,71 @@ jobs:
             cat saida/notas.md
             echo
             echo "O site copia esta release em até 15 minutos (cron do servidor)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Arquivar esta versão
+        # if this step fails, production is already published; the next publish archives it
+        # ("Arquivar a produção atual"), or run this workflow with arquivar-atual
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash .github/mikzfix/arquivar-producao.sh pasta saida | tee -a "$GITHUB_STEP_SUMMARY"
+
+  reverter:
+    needs: modo
+    if: needs.modo.outputs.modo == 'reverter'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Testes
+        run: python3 .github/mikzfix/test_publicar.py
+
+      - name: Versão arquivada (assinatura e ficheiros)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          V: ${{ inputs.reverter-para }}
+        run: |
+          set -euo pipefail
+          mkdir -p arq producao
+          if ! gh release view "$PRODUCAO-$V" -R "$REPO" > /dev/null 2>&1; then
+            echo "A versão $V não está no arquivo ($PRODUCAO-$V não existe)."; exit 1
+          fi
+          gh release download "$PRODUCAO-$V" -R "$REPO" -D arq
+          gh release download "$PRODUCAO" -R "$REPO" -p latest.json -D producao
+          echo "Produção atual: $(jq -r .version producao/latest.json); volta para: $V"
+          # the bytes are the ones published (and signed) back then: no re-signing
+          python3 .github/mikzfix/assinatura.py verificar arq/latest.json arq/latest.json.sig
+          # only an OLDER version than the current production (going up is a normal publish)
+          python3 .github/mikzfix/publicar.py conferir arq "$V" producao/latest.json > arq/ficheiros.txt
+          cat arq/ficheiros.txt
+
+      - name: Repor em mikzfix-remote-producao
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          V: ${{ inputs.reverter-para }}
+        run: |
+          set -euo pipefail
+          # same order as a publish: files, then the signature, then latest.json last
+          while IFS= read -r n; do
+            gh release upload "$PRODUCAO" -R "$REPO" "arq/$n" --clobber
+          done < arq/ficheiros.txt
+          [ -f arq/mikzfix-versao.json ] && gh release upload "$PRODUCAO" -R "$REPO" arq/mikzfix-versao.json --clobber
+          gh release upload "$PRODUCAO" -R "$REPO" arq/latest.json.sig --clobber
+          gh release upload "$PRODUCAO" -R "$REPO" arq/latest.json --clobber
+          quando=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          {
+            echo "Versão de produção **$V**, reposta a $quando (voltar atrás a partir de $(jq -r .version producao/latest.json))."
+            echo
+            echo "Os PCs que já tinham instalado a versão mais recente ficam com ela (a app nunca desce de versão) até sair uma versão corrigida com um número maior. Os downloads novos e os PCs ainda por atualizar ficam com a $V."
+          } > arq/notas.md
+          gh release edit "$PRODUCAO" -R "$REPO" --notes-file arq/notas.md
+          {
+            echo "## O site volta a servir a $V"
+            echo
+            cat arq/notas.md
+            echo
+            echo "O site copia esta release em até 15 minutos (cron do servidor), ou já com Ir buscar agora no painel."
           } >> "$GITHUB_STEP_SUMMARY"

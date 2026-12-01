@@ -119,6 +119,75 @@ class Testes(unittest.TestCase):
                 p.gerar(escolha, v, pasta, None, os.path.join(d, "z"))
 
 
+class Arquivo(unittest.TestCase):
+    """Archive of productions (mikzfix-remote-producao-<versão>) and the rollback checks."""
+
+    def test_maior_arquivada(self):
+        tags = ["nightly", "mikzfix-remote-producao", "mikzfix-remote-v5-test", "mikzfix-remote-producao-1.4.9-mf8",
+                "mikzfix-remote-producao-1.4.9-mf12", "mikzfix-remote-producao-1.4.9-mf9", "mikzfix-remote-producao-lixo",
+                "mikzfix-remote-producao-1.4.9"]
+        self.assertEqual(p.maior_arquivada(tags), (1, 4, 9, 12))
+        self.assertIsNone(p.maior_arquivada(["nightly", "mikzfix-remote-producao"]))
+
+    def test_gerar_recusa_abaixo_da_maior_publicada(self):
+        rel = release_completa()
+        v = p.registar(rel, "1.4.9", "9", INICIO, "abc", 1, "t")
+        with tempfile.TemporaryDirectory() as d:
+            msi = os.path.join(d, "MikzFix_RemoteDesk.msi")
+            with open(msi, "wb") as f:
+                f.write(b"m" * 10)
+            escolha = [{"origem": "MikzFix_RemoteDesk.msi", "destino": "MikzFix_RemoteDesk_win.msi", "chave": "windows-x86_64-msi", "size": 10}]
+            # production was rolled back to mf8, but mf10 was published before: mf9 is refused
+            with self.assertRaises(p.Erro):
+                p.gerar(escolha, v, d, {"version": "1.4.9-mf8"}, os.path.join(d, "a"), maior="1.4.9-mf10")
+            with self.assertRaises(p.Erro):
+                p.gerar(escolha, v, d, {"version": "1.4.9-mf8"}, os.path.join(d, "b"), maior="1.4.9-mf9")
+            self.assertEqual(p.gerar(escolha, v, d, {"version": "1.4.9-mf8"}, os.path.join(d, "c"), maior="1.4.9-mf8")["version"], "1.4.9-mf9")
+
+    def _arquivo(self, d, versao="1.4.9-mf8"):
+        plats = {}
+        for nome, chave in (("MikzFix_RemoteDesk_win.msi", "windows-x86_64-msi"), ("MikzFix_RemoteDesk_mac_intel.dmg", "macos-x86_64")):
+            dados = (nome * 2).encode()
+            with open(os.path.join(d, nome), "wb") as f:
+                f.write(dados)
+            h = hashlib.sha256(dados).hexdigest()
+            plats[chave] = {"url": f"{p.PREFIXO}{nome}?v={h[:12]}", "sha256": h, "size": len(dados)}
+        with open(os.path.join(d, "latest.json"), "w") as f:
+            json.dump({"schema": 1, "app": "mikzfix-remote", "version": versao, "platforms": plats}, f)
+        with open(os.path.join(d, "latest.json.sig"), "w") as f:
+            f.write("AAAA\n")
+
+    def test_ficheiros_e_conferir(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._arquivo(d)
+            self.assertEqual(sorted(p.ficheiros_do_latest(p.ler(os.path.join(d, "latest.json")))),
+                             ["MikzFix_RemoteDesk_mac_intel.dmg", "MikzFix_RemoteDesk_win.msi"])
+            self.assertEqual(len(p.conferir(d, "1.4.9-mf8", {"version": "1.4.9-mf9"})), 2)
+            self.assertEqual(len(p.conferir(d, "1.4.9-mf8", None)), 2)  # backfill: no current to compare
+            # rollback only goes down: same or newer than the current production is refused
+            for atual in ("1.4.9-mf8", "1.4.9-mf7"):
+                with self.assertRaises(p.Erro):
+                    p.conferir(d, "1.4.9-mf8", {"version": atual})
+            with self.assertRaises(p.Erro):
+                p.conferir(d, "1.4.9-mf7", {"version": "1.4.9-mf9"})  # not the version asked for
+            # a file changed after archiving
+            with open(os.path.join(d, "MikzFix_RemoteDesk_win.msi"), "ab") as f:
+                f.write(b"!")
+            with self.assertRaises(p.Erro):
+                p.conferir(d, "1.4.9-mf8", {"version": "1.4.9-mf9"})
+
+    def test_conferir_recusa_nomes_de_fora(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._arquivo(d)
+            j = p.ler(os.path.join(d, "latest.json"))
+            j["platforms"]["windows-x86_64-msi"]["url"] = p.PREFIXO + "../../etc/passwd"
+            with self.assertRaises(p.Erro):
+                p.ficheiros_do_latest(j)
+            j["platforms"]["windows-x86_64-msi"]["url"] = "https://outro.example/MikzFix_RemoteDesk_win.msi"
+            with self.assertRaises(p.Erro):
+                p.ficheiros_do_latest(j)
+
+
 class Assinatura(unittest.TestCase):
     """latest.json signing with a THROWAWAY key made here (never the real one)."""
 
